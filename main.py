@@ -8,7 +8,7 @@ import subprocess
 import sys
 import os
 import re
-from PIL import Image, ImageTk, UnidentifiedImageError
+from PIL import Image, ImageTk, UnidentifiedImageError, ImageFilter
 import time
 import signal
 import logging
@@ -142,7 +142,7 @@ class YoloTrainerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("YOLO Live Trainer & Infer Pro") # Updated Title
+        self.title("YOLO Live Trainer & Infer Pro + Image Resizer") # Updated Title
         self.geometry("1350x1000")
         ctk.set_appearance_mode("system")
         ctk.set_default_color_theme("blue")
@@ -182,6 +182,16 @@ class YoloTrainerApp(ctk.CTk):
         self.current_inference_frame_count = 0 # For video progress
         self.total_inference_frames = 0 # For video progress
 
+        # Resize States
+        self.resize_source_images = []  # List of image paths
+        self.resize_output_folder = None
+        self.current_resize_preview_index = 0
+        self.resize_preview_photoimage = None
+        self.is_resizing = False
+        self.resize_thread = None
+        self.resize_log_queue = queue.Queue()
+        self.resize_stop_event = threading.Event()
+
         # Shared/System States
         self.gpu_monitor_thread = None
         self.gpu_stop_event = threading.Event()
@@ -200,17 +210,21 @@ class YoloTrainerApp(ctk.CTk):
 
         self.tab_view.add("Train")
         self.tab_view.add("Infer")
+        self.tab_view.add("Resize")
 
         # Set weights for tab content frames
         self.tab_view.tab("Train").grid_columnconfigure(1, weight=1) # Status panel takes more space
         self.tab_view.tab("Train").grid_rowconfigure(0, weight=1)
         self.tab_view.tab("Infer").grid_columnconfigure(1, weight=3) # Output panel takes more space
         self.tab_view.tab("Infer").grid_rowconfigure(0, weight=1)
+        self.tab_view.tab("Resize").grid_columnconfigure(1, weight=3) # Preview panel takes more space
+        self.tab_view.tab("Resize").grid_rowconfigure(0, weight=1)
 
 
         # --- Populate Tabs ---
         self._create_train_tab_content(self.tab_view.tab("Train"))
         self._create_infer_tab_content(self.tab_view.tab("Infer"))
+        self._create_resize_tab_content(self.tab_view.tab("Resize"))
 
         # --- Initial State ---
         self._update_train_status_indicator("Idle")
@@ -568,6 +582,204 @@ class YoloTrainerApp(ctk.CTk):
         current_row += 1
 
 
+    # --- Resize Tab UI Creation ---
+    def _create_resize_tab_content(self, tab_frame):
+        """Creates the resize configuration and preview panels within the Resize tab."""
+        self._create_resize_config_panel(tab_frame)
+        self._create_resize_preview_panel(tab_frame)
+
+    def _create_resize_config_panel(self, parent_frame):
+        """Creates the configuration panel for the Resize tab."""
+        config_outer_frame = ctk.CTkFrame(parent_frame, width=400, corner_radius=10)
+        config_outer_frame.grid(row=0, column=0, padx=(0, 10), pady=0, sticky="nsew")
+        config_outer_frame.grid_rowconfigure(1, weight=1)
+        config_outer_frame.grid_propagate(False)
+
+        config_header = self._create_section_header(config_outer_frame, "Resize Configuration")
+        config_header.pack(fill="x", padx=PAD_X, pady=PAD_Y_SECTION)
+
+        config_frame = ctk.CTkFrame(config_outer_frame, fg_color="transparent")
+        config_frame.pack(fill="both", expand=True, padx=0, pady=0)
+        config_frame.grid_columnconfigure(1, weight=1)
+        
+        row_idx = 0
+
+        # --- Input Selection ---
+        ctk.CTkLabel(config_frame, text="Input Source:", anchor="w", font=ctk.CTkFont(size=13, weight="bold")).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(PAD_Y, 0), sticky="w")
+        row_idx += 1
+        
+        ctk.CTkLabel(config_frame, text="Single Image:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_single_image_entry = ctk.CTkEntry(config_frame, placeholder_text="Select single image")
+        self.resize_single_image_entry.grid(row=row_idx, column=1, padx=PAD_Y, pady=PAD_Y, sticky="ew")
+        ctk.CTkButton(config_frame, text="Browse", image=self.icon_browse, compound="left", width=90, command=self._browse_resize_single_image).grid(row=row_idx, column=2, padx=(PAD_Y, PAD_X), pady=PAD_Y)
+        row_idx += 1
+        
+        ctk.CTkLabel(config_frame, text="Batch Folder:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_batch_folder_entry = ctk.CTkEntry(config_frame, placeholder_text="Select folder with images")
+        self.resize_batch_folder_entry.grid(row=row_idx, column=1, padx=PAD_Y, pady=PAD_Y, sticky="ew")
+        ctk.CTkButton(config_frame, text="Browse", image=self.icon_folder, compound="left", width=90, command=self._browse_resize_batch_folder).grid(row=row_idx, column=2, padx=(PAD_Y, PAD_X), pady=PAD_Y)
+        row_idx += 1
+
+        # Image count label
+        self.resize_image_count_label = ctk.CTkLabel(config_frame, text="No images selected", text_color="gray", anchor="w")
+        self.resize_image_count_label.grid(row=row_idx, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=(0, PAD_Y), sticky="ew")
+        row_idx += 1
+
+        # --- Separator ---
+        ctk.CTkFrame(config_frame, height=SEPARATOR_HEIGHT, fg_color="gray50").grid(row=row_idx, column=0, columnspan=3, sticky="ew", padx=PAD_X, pady=PAD_Y)
+        row_idx += 1
+
+        # --- Resize Method Selection ---
+        ctk.CTkLabel(config_frame, text="Resize Method:", anchor="w", font=ctk.CTkFont(size=13, weight="bold")).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(PAD_Y, 0), sticky="w")
+        row_idx += 1
+        
+        self.resize_method_var = tk.StringVar(value="fixed")
+        ctk.CTkRadioButton(config_frame, text="Fixed Size", variable=self.resize_method_var, value="fixed", command=self._on_resize_method_change).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=PAD_Y, sticky="w")
+        row_idx += 1
+        ctk.CTkRadioButton(config_frame, text="Maintain Aspect Ratio (with padding)", variable=self.resize_method_var, value="aspect", command=self._on_resize_method_change).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=PAD_Y, sticky="w")
+        row_idx += 1
+        ctk.CTkRadioButton(config_frame, text="Scale by Percentage", variable=self.resize_method_var, value="percentage", command=self._on_resize_method_change).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=PAD_Y, sticky="w")
+        row_idx += 1
+        ctk.CTkRadioButton(config_frame, text="Smart Crop (for products)", variable=self.resize_method_var, value="smart_crop", command=self._on_resize_method_change).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=PAD_Y, sticky="w")
+        row_idx += 1
+
+        # --- Separator ---
+        ctk.CTkFrame(config_frame, height=SEPARATOR_HEIGHT, fg_color="gray50").grid(row=row_idx, column=0, columnspan=3, sticky="ew", padx=PAD_X, pady=PAD_Y)
+        row_idx += 1
+
+        # --- Dimension Settings ---
+        ctk.CTkLabel(config_frame, text="Dimensions:", anchor="w", font=ctk.CTkFont(size=13, weight="bold")).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(PAD_Y, 0), sticky="w")
+        row_idx += 1
+
+        # Width
+        ctk.CTkLabel(config_frame, text="Width:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_width_entry = ctk.CTkEntry(config_frame, placeholder_text="e.g., 640")
+        self.resize_width_entry.grid(row=row_idx, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+        self.resize_width_entry.insert(0, "640")
+        row_idx += 1
+
+        # Height
+        ctk.CTkLabel(config_frame, text="Height:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_height_entry = ctk.CTkEntry(config_frame, placeholder_text="e.g., 640")
+        self.resize_height_entry.grid(row=row_idx, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+        self.resize_height_entry.insert(0, "640")
+        row_idx += 1
+
+        # Percentage (hidden initially)
+        self.percentage_label = ctk.CTkLabel(config_frame, text="Scale %:", anchor="w")
+        self.resize_percentage_entry = ctk.CTkEntry(config_frame, placeholder_text="e.g., 50")
+        
+        # Quality
+        ctk.CTkLabel(config_frame, text="Quality (1-100):", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_quality_entry = ctk.CTkEntry(config_frame, placeholder_text="e.g., 95")
+        self.resize_quality_entry.grid(row=row_idx, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+        self.resize_quality_entry.insert(0, "95")
+        row_idx += 1
+
+        # Padding color (for aspect ratio method)
+        self.padding_color_label = ctk.CTkLabel(config_frame, text="Padding Color:", anchor="w")
+        self.resize_padding_color_var = tk.StringVar(value="white")
+        self.resize_padding_color_combo = ctk.CTkComboBox(config_frame, values=["white", "black", "gray", "blur"], variable=self.resize_padding_color_var)
+
+        # --- Separator ---
+        ctk.CTkFrame(config_frame, height=SEPARATOR_HEIGHT, fg_color="gray50").grid(row=row_idx, column=0, columnspan=3, sticky="ew", padx=PAD_X, pady=PAD_Y)
+        row_idx += 1
+
+        # --- Output Settings ---
+        ctk.CTkLabel(config_frame, text="Output Settings:", anchor="w", font=ctk.CTkFont(size=13, weight="bold")).grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(PAD_Y, 0), sticky="w")
+        row_idx += 1
+
+        ctk.CTkLabel(config_frame, text="Output Folder:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_output_folder_entry = ctk.CTkEntry(config_frame, placeholder_text="Select output folder")
+        self.resize_output_folder_entry.grid(row=row_idx, column=1, padx=PAD_Y, pady=PAD_Y, sticky="ew")
+        ctk.CTkButton(config_frame, text="Browse", image=self.icon_folder, compound="left", width=90, command=self._browse_resize_output_folder).grid(row=row_idx, column=2, padx=(PAD_Y, PAD_X), pady=PAD_Y)
+        row_idx += 1
+
+        # Output format
+        ctk.CTkLabel(config_frame, text="Output Format:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_format_combo = ctk.CTkComboBox(config_frame, values=["Same as input", "JPG", "PNG", "WEBP"])
+        self.resize_format_combo.grid(row=row_idx, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+        self.resize_format_combo.set("Same as input")
+        row_idx += 1
+
+        # Filename prefix
+        ctk.CTkLabel(config_frame, text="Filename Prefix:", anchor="w").grid(row=row_idx, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+        self.resize_prefix_entry = ctk.CTkEntry(config_frame, placeholder_text="e.g., resized_")
+        self.resize_prefix_entry.grid(row=row_idx, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+        self.resize_prefix_entry.insert(0, "resized_")
+        row_idx += 1
+
+        # Spacer
+        config_frame.grid_rowconfigure(row_idx, weight=1)
+        row_idx += 1
+
+        # --- Control Buttons ---
+        self.resize_control_frame = ctk.CTkFrame(config_frame, fg_color="transparent")
+        self.resize_control_frame.grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(PAD_Y * 2, PAD_Y), sticky="ew")
+        self.resize_start_button = ctk.CTkButton(self.resize_control_frame, text="Start Resize", image=self.icon_play, compound="left", command=self._start_resize, fg_color="#4CAF50", hover_color="#45A049")
+        self.resize_start_button.pack(side="left", padx=(0, PAD_Y))
+        self.resize_stop_button = ctk.CTkButton(self.resize_control_frame, text="Stop", image=self.icon_stop, compound="left", command=self._stop_resize, state="disabled", fg_color="#D32F2F", hover_color="#C62828")
+        self.resize_stop_button.pack(side="left", padx=PAD_Y)
+        self.resize_results_button = ctk.CTkButton(self.resize_control_frame, text="Open Output", image=self.icon_folder, compound="left", command=self._open_resize_output_folder, state="disabled")
+        self.resize_results_button.pack(side="right", padx=(PAD_Y, 0))
+        row_idx += 1
+
+        # Progress bar
+        self.resize_progress_bar = ctk.CTkProgressBar(config_frame, height=10)
+        self.resize_progress_bar.grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(0, PAD_Y), sticky="ew")
+        self.resize_progress_bar.set(0)
+        row_idx += 1
+
+        # Status label
+        self.resize_status_label = ctk.CTkLabel(config_frame, text="Status: Idle", text_color="gray", anchor="w")
+        self.resize_status_label.grid(row=row_idx, column=0, columnspan=3, padx=PAD_X, pady=(PAD_Y, PAD_Y_SECTION[1]), sticky="ew")
+
+    def _create_resize_preview_panel(self, parent_frame):
+        """Creates the preview panel for the Resize tab."""
+        preview_frame = ctk.CTkFrame(parent_frame, corner_radius=10)
+        preview_frame.grid(row=0, column=1, padx=(0, 0), pady=0, sticky="nsew")
+        preview_frame.grid_columnconfigure(0, weight=1)
+        preview_frame.grid_rowconfigure(1, weight=1)
+        preview_frame.grid_rowconfigure(3, weight=0)
+
+        current_row = 0
+
+        # --- Header ---
+        self._create_section_header(preview_frame, "Image Preview").grid(row=current_row, column=0, padx=PAD_X, pady=PAD_Y_SECTION, sticky="ew")
+        current_row += 1
+
+        # --- Preview Display ---
+        self.resize_preview_label = ctk.CTkLabel(preview_frame, text="No image selected\n\nSelect a single image or folder to preview", text_color="gray", anchor="center", font=ctk.CTkFont(size=14))
+        self.resize_preview_label.grid(row=current_row, column=0, padx=PAD_X, pady=PAD_Y, sticky="nsew")
+        current_row += 1
+
+        # --- Navigation Buttons (for batch preview) ---
+        self.resize_nav_frame = ctk.CTkFrame(preview_frame, fg_color="transparent")
+        self.resize_nav_frame.grid(row=current_row, column=0, padx=PAD_X, pady=PAD_Y, sticky="ew")
+        self.resize_nav_frame.grid_columnconfigure(1, weight=1)
+        
+        self.resize_prev_button = ctk.CTkButton(self.resize_nav_frame, text="◀ Previous", width=100, command=self._show_prev_resize_image, state="disabled")
+        self.resize_prev_button.grid(row=0, column=0, padx=PAD_Y)
+        
+        self.resize_image_index_label = ctk.CTkLabel(self.resize_nav_frame, text="0 / 0", anchor="center")
+        self.resize_image_index_label.grid(row=0, column=1, padx=PAD_Y)
+        
+        self.resize_next_button = ctk.CTkButton(self.resize_nav_frame, text="Next ▶", width=100, command=self._show_next_resize_image, state="disabled")
+        self.resize_next_button.grid(row=0, column=2, padx=PAD_Y)
+        current_row += 1
+
+        # --- Console Output ---
+        self._create_section_header(preview_frame, "Resize Console").grid(row=current_row, column=0, padx=PAD_X, pady=(PAD_Y_SECTION[0], PAD_Y), sticky="ew")
+        current_row += 1
+        resize_console_frame = ctk.CTkFrame(preview_frame, corner_radius=5, height=150)
+        resize_console_frame.grid(row=current_row, column=0, padx=PAD_X, pady=(0, PAD_X), sticky="nsew")
+        resize_console_frame.grid_propagate(False)
+        resize_console_frame.grid_columnconfigure(0, weight=1)
+        resize_console_frame.grid_rowconfigure(0, weight=1)
+        self.resize_console_log = ctk.CTkTextbox(resize_console_frame, wrap="word", state="disabled", font=("Courier New", 9), border_width=0, fg_color="transparent")
+        self.resize_console_log.grid(row=0, column=0, padx=1, pady=1, sticky="nsew")
+
+
     # --- Plot Setup/Color Getters (remain mostly the same, used by training tab) ---
     def _setup_plots(self):
         plot_text_color = self._get_plot_text_color()
@@ -751,7 +963,7 @@ class YoloTrainerApp(ctk.CTk):
 
     # --- Combined Queue Processing ---
     def _process_queues(self):
-        """Processes both training and inference log queues."""
+        """Processes training, inference, and resize log queues."""
         # Process Training Queue
         try:
             while True:
@@ -769,6 +981,9 @@ class YoloTrainerApp(ctk.CTk):
                 else: self._log(line, self.infer_console_log); self._parse_infer_log_line(line)
         except queue.Empty: pass
         except Exception as e: logging.exception(f"Error processing inference queue: {e}")
+
+        # Process Resize Queue
+        self._process_resize_queue()
 
         # Reschedule
         self.queue_check_job = self.after(OUTPUT_UPDATE_INTERVAL_MS, self._process_queues)
@@ -1730,19 +1945,381 @@ class YoloTrainerApp(ctk.CTk):
         except Exception as e: logging.exception("Error updating system display")
 
 
-    # --- Window Closing (Handle both Train and Infer) ---
+    # ==================== RESIZE TAB METHODS ====================
+    
+    # --- Resize Tab Browse Methods ---
+    def _browse_resize_single_image(self):
+        filepath = filedialog.askopenfilename(title="Select Image",
+                                             filetypes=[("Image Files", "*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff")])
+        if filepath:
+            self.resize_single_image_entry.delete(0, tk.END)
+            self.resize_single_image_entry.insert(0, filepath)
+            self.resize_batch_folder_entry.delete(0, tk.END)
+            self.resize_source_images = [filepath]
+            self.current_resize_preview_index = 0
+            self._update_resize_image_count()
+            self._show_resize_preview()
+
+    def _browse_resize_batch_folder(self):
+        folder_path = filedialog.askdirectory(title="Select Folder with Images")
+        if folder_path:
+            self.resize_batch_folder_entry.delete(0, tk.END)
+            self.resize_batch_folder_entry.insert(0, folder_path)
+            self.resize_single_image_entry.delete(0, tk.END)
+            
+            image_files = []
+            for ext in IMAGE_EXTENSIONS:
+                image_files.extend(glob.glob(os.path.join(folder_path, f"*{ext}")))
+                image_files.extend(glob.glob(os.path.join(folder_path, f"*{ext.upper()}")))
+            
+            self.resize_source_images = sorted(list(set(image_files)))
+            self.current_resize_preview_index = 0
+            self._update_resize_image_count()
+            self._show_resize_preview()
+
+    def _browse_resize_output_folder(self):
+        folder_path = filedialog.askdirectory(title="Select Output Folder")
+        if folder_path:
+            self.resize_output_folder_entry.delete(0, tk.END)
+            self.resize_output_folder_entry.insert(0, folder_path)
+            self.resize_output_folder = folder_path
+
+    # --- Resize UI Update Methods ---
+    def _update_resize_image_count(self):
+        count = len(self.resize_source_images)
+        if count == 0:
+            self.resize_image_count_label.configure(text="No images selected", text_color="gray")
+            self.resize_prev_button.configure(state="disabled")
+            self.resize_next_button.configure(state="disabled")
+        elif count == 1:
+            self.resize_image_count_label.configure(text="1 image selected", text_color="#4CAF50")
+            self.resize_prev_button.configure(state="disabled")
+            self.resize_next_button.configure(state="disabled")
+        else:
+            self.resize_image_count_label.configure(text=f"{count} images selected", text_color="#4CAF50")
+            self.resize_prev_button.configure(state="normal")
+            self.resize_next_button.configure(state="normal")
+        
+        self._update_resize_nav_label()
+
+    def _update_resize_nav_label(self):
+        total = len(self.resize_source_images)
+        if total > 0:
+            current = self.current_resize_preview_index + 1
+            self.resize_image_index_label.configure(text=f"{current} / {total}")
+        else:
+            self.resize_image_index_label.configure(text="0 / 0")
+
+    def _on_resize_method_change(self):
+        method = self.resize_method_var.get()
+        
+        if method == "percentage":
+            self.resize_width_entry.grid_remove()
+            self.resize_height_entry.grid_remove()
+            ctk.CTkLabel(self.resize_width_entry.master, text="Width:", anchor="w").grid_remove()
+            ctk.CTkLabel(self.resize_height_entry.master, text="Height:", anchor="w").grid_remove()
+            
+            row = self.resize_width_entry.grid_info()['row']
+            self.percentage_label.grid(row=row, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+            self.resize_percentage_entry.grid(row=row, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+            
+            self.padding_color_label.grid_remove()
+            self.resize_padding_color_combo.grid_remove()
+        
+        elif method == "aspect":
+            self.percentage_label.grid_remove()
+            self.resize_percentage_entry.grid_remove()
+            
+            for widget in self.resize_width_entry.master.winfo_children():
+                if isinstance(widget, ctk.CTkLabel) and widget.cget("text") in ["Width:", "Height:"]:
+                    widget.grid()
+            self.resize_width_entry.grid()
+            self.resize_height_entry.grid()
+            
+            row = self.resize_quality_entry.grid_info()['row'] + 1
+            self.padding_color_label.grid(row=row, column=0, padx=(PAD_X, PAD_Y), pady=PAD_Y, sticky="w")
+            self.resize_padding_color_combo.grid(row=row, column=1, columnspan=2, padx=(PAD_Y, PAD_X), pady=PAD_Y, sticky="ew")
+        
+        else:
+            self.percentage_label.grid_remove()
+            self.resize_percentage_entry.grid_remove()
+            self.padding_color_label.grid_remove()
+            self.resize_padding_color_combo.grid_remove()
+            
+            for widget in self.resize_width_entry.master.winfo_children():
+                if isinstance(widget, ctk.CTkLabel) and widget.cget("text") in ["Width:", "Height:"]:
+                    widget.grid()
+            self.resize_width_entry.grid()
+            self.resize_height_entry.grid()
+
+    # --- Resize Preview Methods ---
+    def _show_resize_preview(self):
+        if not self.resize_source_images:
+            self.resize_preview_label.configure(image=None, text="No image selected\n\nSelect a single image or folder to preview")
+            self.resize_preview_photoimage = None
+            return
+
+        try:
+            image_path = self.resize_source_images[self.current_resize_preview_index]
+            img = Image.open(image_path)
+            
+            img_info = f"Original: {img.width}x{img.height}\n{os.path.basename(image_path)}"
+            
+            preview_width, preview_height = 800, 600
+            img.thumbnail((preview_width, preview_height), Image.Resampling.LANCZOS)
+            
+            photo = ImageTk.PhotoImage(img)
+            self.resize_preview_photoimage = photo
+            self.resize_preview_label.configure(image=photo, text="")
+            
+        except Exception as e:
+            logging.error(f"Error loading preview image: {e}")
+            self.resize_preview_label.configure(image=None, text=f"Error loading image:\n{str(e)}")
+            self.resize_preview_photoimage = None
+
+    def _show_prev_resize_image(self):
+        if self.resize_source_images:
+            self.current_resize_preview_index = (self.current_resize_preview_index - 1) % len(self.resize_source_images)
+            self._update_resize_nav_label()
+            self._show_resize_preview()
+
+    def _show_next_resize_image(self):
+        if self.resize_source_images:
+            self.current_resize_preview_index = (self.current_resize_preview_index + 1) % len(self.resize_source_images)
+            self._update_resize_nav_label()
+            self._show_resize_preview()
+
+    # --- Resize Processing Methods ---
+    def _start_resize(self):
+        if not self.resize_source_images:
+            messagebox.showerror("No Images", "Please select an image or folder to resize.")
+            return
+
+        output_folder = self.resize_output_folder_entry.get().strip()
+        if not output_folder:
+            messagebox.showerror("No Output Folder", "Please select an output folder.")
+            return
+
+        if not os.path.exists(output_folder):
+            try:
+                os.makedirs(output_folder)
+            except Exception as e:
+                messagebox.showerror("Error", f"Could not create output folder:\n{e}")
+                return
+
+        method = self.resize_method_var.get()
+        
+        if method == "percentage":
+            try:
+                percentage = int(self.resize_percentage_entry.get())
+                if percentage <= 0:
+                    raise ValueError()
+            except:
+                messagebox.showerror("Invalid Input", "Please enter a valid percentage (e.g., 50)")
+                return
+            width = height = None
+        else:
+            try:
+                width = int(self.resize_width_entry.get())
+                height = int(self.resize_height_entry.get())
+                if width <= 0 or height <= 0:
+                    raise ValueError()
+            except:
+                messagebox.showerror("Invalid Input", "Please enter valid width and height values.")
+                return
+            percentage = None
+
+        try:
+            quality = int(self.resize_quality_entry.get())
+            if quality < 1 or quality > 100:
+                raise ValueError()
+        except:
+            messagebox.showerror("Invalid Input", "Quality must be between 1 and 100.")
+            return
+
+        padding_color = self.resize_padding_color_var.get() if method == "aspect" else "white"
+        output_format = self.resize_format_combo.get()
+        filename_prefix = self.resize_prefix_entry.get()
+
+        resize_params = {
+            'method': method,
+            'width': width,
+            'height': height,
+            'percentage': percentage,
+            'quality': quality,
+            'padding_color': padding_color,
+            'output_format': output_format,
+            'filename_prefix': filename_prefix,
+            'output_folder': output_folder
+        }
+
+        self._log(f"Starting resize of {len(self.resize_source_images)} images...\n" + "="*30 + "\n", self.resize_console_log)
+        
+        self.is_resizing = True
+        self.resize_start_button.configure(state="disabled")
+        self.resize_stop_button.configure(state="normal")
+        self.resize_status_label.configure(text="Status: Resizing...", text_color="#2196F3")
+        self.resize_progress_bar.set(0)
+        self.resize_stop_event.clear()
+
+        self.resize_thread = threading.Thread(target=self._run_resize_process, args=(resize_params,), daemon=True, name="ResizeThread")
+        self.resize_thread.start()
+        logging.info("Resize thread started.")
+
+    def _run_resize_process(self, params):
+        total_images = len(self.resize_source_images)
+        successful = 0
+        failed = 0
+
+        for idx, image_path in enumerate(self.resize_source_images):
+            if self.resize_stop_event.is_set():
+                self.resize_log_queue.put(("log", "Resize process stopped by user.\n"))
+                break
+
+            try:
+                filename = os.path.basename(image_path)
+                self.resize_log_queue.put(("log", f"Processing [{idx+1}/{total_images}]: {filename}\n"))
+                
+                img = Image.open(image_path)
+                original_format = img.format
+                
+                resized_img = self._resize_image(img, params)
+                
+                output_format = params['output_format']
+                if output_format == "Same as input":
+                    ext = os.path.splitext(filename)[1]
+                else:
+                    ext = f".{output_format.lower()}"
+                
+                base_name = os.path.splitext(filename)[0]
+                output_filename = f"{params['filename_prefix']}{base_name}{ext}"
+                output_path = os.path.join(params['output_folder'], output_filename)
+                
+                save_format = original_format if output_format == "Same as input" else output_format.upper()
+                if save_format == "JPG":
+                    save_format = "JPEG"
+                
+                if resized_img.mode == "RGBA" and save_format == "JPEG":
+                    resized_img = resized_img.convert("RGB")
+                
+                resized_img.save(output_path, format=save_format, quality=params['quality'])
+                
+                self.resize_log_queue.put(("log", f"✓ Saved: {output_filename}\n"))
+                successful += 1
+                
+            except Exception as e:
+                self.resize_log_queue.put(("log", f"✗ Error processing {filename}: {e}\n"))
+                logging.error(f"Error processing {image_path}: {e}")
+                failed += 1
+            
+            progress = (idx + 1) / total_images
+            self.resize_log_queue.put(("progress", progress))
+
+        summary = f"\n{'='*30}\nResize Complete!\nSuccessful: {successful}\nFailed: {failed}\nTotal: {total_images}\n"
+        self.resize_log_queue.put(("log", summary))
+        self.resize_log_queue.put(("complete", None))
+
+    def _resize_image(self, img, params):
+        method = params['method']
+        
+        if method == "fixed":
+            return img.resize((params['width'], params['height']), Image.Resampling.LANCZOS)
+        
+        elif method == "aspect":
+            target_w, target_h = params['width'], params['height']
+            img.thumbnail((target_w, target_h), Image.Resampling.LANCZOS)
+            
+            padding_color = params['padding_color']
+            if padding_color == "blur":
+                background = img.copy().resize((target_w, target_h), Image.Resampling.LANCZOS)
+                background = background.filter(ImageFilter.GaussianBlur(radius=20))
+            else:
+                color_map = {"white": (255, 255, 255), "black": (0, 0, 0), "gray": (128, 128, 128)}
+                color = color_map.get(padding_color, (255, 255, 255))
+                background = Image.new("RGB", (target_w, target_h), color)
+            
+            offset = ((target_w - img.width) // 2, (target_h - img.height) // 2)
+            background.paste(img, offset)
+            return background
+        
+        elif method == "percentage":
+            percentage = params['percentage']
+            new_w = int(img.width * percentage / 100)
+            new_h = int(img.height * percentage / 100)
+            return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        
+        elif method == "smart_crop":
+            target_w, target_h = params['width'], params['height']
+            img_aspect = img.width / img.height
+            target_aspect = target_w / target_h
+            
+            if img_aspect > target_aspect:
+                new_width = int(img.height * target_aspect)
+                offset = (img.width - new_width) // 2
+                img = img.crop((offset, 0, offset + new_width, img.height))
+            else:
+                new_height = int(img.width / target_aspect)
+                offset = (img.height - new_height) // 2
+                img = img.crop((0, offset, img.width, offset + new_height))
+            
+            return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        
+        return img
+
+    def _stop_resize(self):
+        if self.is_resizing:
+            logging.info("Stop resize requested.")
+            self.resize_stop_event.set()
+            self._log("Stopping resize process...\n", self.resize_console_log)
+
+    def _open_resize_output_folder(self):
+        output_folder = self.resize_output_folder_entry.get().strip()
+        if output_folder and os.path.exists(output_folder):
+            try:
+                if sys.platform == 'win32':
+                    os.startfile(output_folder)
+                elif sys.platform == 'darwin':
+                    subprocess.Popen(['open', output_folder])
+                else:
+                    subprocess.Popen(['xdg-open', output_folder])
+            except Exception as e:
+                messagebox.showerror("Error", f"Could not open output folder:\n{e}")
+
+    def _process_resize_queue(self):
+        try:
+            while True:
+                item = self.resize_log_queue.get_nowait()
+                item_type, data = item
+                
+                if item_type == "log":
+                    self._log(data, self.resize_console_log)
+                elif item_type == "progress":
+                    self.resize_progress_bar.set(data)
+                elif item_type == "complete":
+                    self.is_resizing = False
+                    self.resize_start_button.configure(state="normal")
+                    self.resize_stop_button.configure(state="disabled")
+                    self.resize_results_button.configure(state="normal")
+                    self.resize_status_label.configure(text="Status: Complete", text_color="#4CAF50")
+                    
+        except queue.Empty:
+            pass
+
+
+    # --- Window Closing (Handle Train, Infer, and Resize) ---
     def on_closing(self):
         logging.info("Window close requested.")
         active_processes = []
         if self.is_training: active_processes.append("Training")
         if self.is_inferring: active_processes.append("Inference")
+        if self.is_resizing: active_processes.append("Resize")
 
         confirm_exit = True
         if active_processes:
             process_list = " and ".join(active_processes)
             confirm_exit = messagebox.askyesno("Exit Confirmation",
-                                               f"{process_list} is in progress. Are you sure you want to exit?\n"
-                                               "Running processes will be terminated.")
+                                              f"{process_list} is in progress. Are you sure you want to exit?\n"
+                                              "Running processes will be terminated.")
 
         if confirm_exit:
             logging.info("Proceeding with shutdown.")
@@ -1764,8 +2341,12 @@ class YoloTrainerApp(ctk.CTk):
                 self.infer_stop_event.set()
                 self._terminate_process_nicely(self.inference_process, "Inference")
 
+            if self.is_resizing:
+                logging.info("Signalling resize process to stop...")
+                self.resize_stop_event.set()
+
             # 3. Wait briefly for threads to potentially finish
-            threads_to_join = [self.gpu_monitor_thread, self.training_thread, self.inference_thread]
+            threads_to_join = [self.gpu_monitor_thread, self.training_thread, self.inference_thread, self.resize_thread]
             for thread in threads_to_join:
                 if thread and thread.is_alive():
                     try:
